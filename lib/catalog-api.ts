@@ -6,6 +6,8 @@ export const PRODUCT_CATEGORIES = [
   "Bolsas",
 ] as const;
 
+export const MAX_PRODUCT_IMAGES = 3;
+
 export type ProductCategory = string;
 
 export type Product = {
@@ -18,6 +20,15 @@ export type Product = {
 };
 
 export type ProductInput = Omit<Product, "id">;
+
+export type CatalogImage = {
+  id: string;
+  publicId: string;
+  url: string;
+  mimeType: string;
+  size: number;
+  createdAt: string;
+};
 
 export class CatalogApiError extends Error {
   constructor(message: string) {
@@ -51,16 +62,46 @@ async function request<T>(
 }
 
 function serializedImages(images: ProductInput["images"]) {
-  if (images.length > 1) {
-    throw new CatalogApiError(
-      "O banco atual aceita uma imagem por peça. Remova as imagens extras antes de salvar.",
-    );
+  if (images.length > MAX_PRODUCT_IMAGES) {
+    throw new CatalogApiError("Cada peça pode ter no máximo 3 imagens.");
   }
-  return images;
+  return images.map(({ url }) => ({ url }));
 }
 
 export async function listProducts(): Promise<Product[]> {
   return request<Product[]>("/api/products");
+}
+
+export async function uploadImage(
+  file: File,
+  token: string,
+  purpose = "products",
+): Promise<CatalogImage> {
+  const formData = new FormData();
+  formData.append("file", file);
+  formData.append("purpose", purpose);
+  const response = await fetch("/api/images", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+    body: formData,
+  });
+
+  if (!response.ok) {
+    const result = (await response.json()) as { error?: unknown };
+    throw new CatalogApiError(
+      typeof result.error === "string" && result.error
+        ? result.error
+        : "O upload da imagem falhou.",
+    );
+  }
+  return (await response.json()) as CatalogImage;
+}
+
+export async function deleteImage(id: string, token: string): Promise<void> {
+  await request<void>(`/api/images/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
 }
 
 export async function createProduct(

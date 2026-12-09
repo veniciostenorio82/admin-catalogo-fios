@@ -8,10 +8,13 @@ import {
   type FormEvent,
 } from "react";
 import {
+  MAX_PRODUCT_IMAGES,
   PRODUCT_CATEGORIES,
   createProduct,
+  deleteImage,
   deleteProduct,
   listProducts,
+  uploadImage,
   updateProduct,
   type Product,
   type ProductCategory,
@@ -23,6 +26,7 @@ type ImageDraft = {
   name: string;
   previewUrl: string;
   source: { id: string; url: string };
+  file?: File;
 };
 
 type FormValues = {
@@ -115,6 +119,7 @@ export default function CatalogAdmin() {
   const [notice, setNotice] = useState("");
   const [adminToken, setAdminToken] = useState("");
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
   const addButtonRef = useRef<HTMLButtonElement>(null);
 
   const loadCatalog = useCallback(async () => {
@@ -166,11 +171,17 @@ export default function CatalogAdmin() {
   }
 
   function closeEditor() {
+    imageDrafts.forEach((image) => {
+      if (image.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(image.previewUrl);
+      }
+    });
     setEditorOpen(false);
     setEditingProduct(null);
     setValues(initialForm);
     setImageDrafts([]);
     setImageUrl("");
+    if (imageInputRef.current) imageInputRef.current.value = "";
     setFormError("");
     requestAnimationFrame(() => addButtonRef.current?.focus());
   }
@@ -182,11 +193,12 @@ export default function CatalogAdmin() {
       setFormError("Informe uma URL HTTP(S) ou um caminho local iniciado por /.");
       return;
     }
-    if (imageDrafts.length >= 1) {
-      setFormError("O banco atual aceita uma imagem por peça.");
+    if (imageDrafts.length >= MAX_PRODUCT_IMAGES) {
+      setFormError("Cada peça pode ter no máximo 3 imagens.");
       return;
     }
-    setImageDrafts([
+    setImageDrafts((current) => [
+      ...current,
       {
         key: crypto.randomUUID(),
         name: "Imagem da peça",
@@ -206,6 +218,46 @@ export default function CatalogAdmin() {
     setImageDrafts((current) => {
       return current.filter((image) => image.key !== key);
     });
+    if (removedImage?.file && imageInputRef.current) {
+      imageInputRef.current.value = "";
+    }
+  }
+
+  function addImageFiles(files: FileList | null) {
+    if (!files?.length) return;
+    const selectedFiles = Array.from(files);
+    if (imageDrafts.length + selectedFiles.length > MAX_PRODUCT_IMAGES) {
+      setFormError("Cada peça pode ter no máximo 3 imagens.");
+      return;
+    }
+    for (const file of selectedFiles) {
+      if (file.size > 5 * 1024 * 1024) {
+        setFormError("Cada imagem deve ter no máximo 5 MB.");
+        return;
+      }
+      if (
+        file.type &&
+        !["image/jpeg", "image/png", "image/webp"].includes(file.type)
+      ) {
+        setFormError("Formato não permitido. Use JPEG, PNG ou WebP.");
+        return;
+      }
+    }
+
+    setImageDrafts((current) => [
+      ...current,
+      ...selectedFiles.map((file) => {
+        const previewUrl = URL.createObjectURL(file);
+        return {
+          key: crypto.randomUUID(),
+          name: file.name,
+          previewUrl,
+          source: { id: crypto.randomUUID(), url: previewUrl },
+          file,
+        };
+      }),
+    ]);
+    setFormError("");
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -225,19 +277,32 @@ export default function CatalogAdmin() {
       setFormError("Selecione uma categoria.");
       return;
     }
-    if (imageDrafts.length > 1) {
-      setFormError("O banco atual aceita uma imagem por peça.");
+    if (imageDrafts.length > MAX_PRODUCT_IMAGES) {
+      setFormError("Cada peça pode ter no máximo 3 imagens.");
       return;
     }
 
     setSaving(true);
+    const uploadedImageIds: string[] = [];
     try {
+      const uploadedImages = new Map<string, { id: string; url: string }>();
+      for (const image of imageDrafts) {
+        if (!image.file) continue;
+        const uploadedImage = await uploadImage(image.file, adminToken);
+        uploadedImageIds.push(uploadedImage.id);
+        uploadedImages.set(image.key, {
+          id: uploadedImage.id,
+          url: uploadedImage.url,
+        });
+      }
       const payload = {
         name: values.name.trim(),
         price: priceValue,
         description: values.description.trim(),
         category: values.category,
-        images: imageDrafts.map((image) => image.source),
+        images: imageDrafts.map(
+          (image) => uploadedImages.get(image.key) ?? image.source,
+        ),
       };
       if (editingProduct) {
         await updateProduct(editingProduct.id, payload, adminToken);
@@ -248,9 +313,24 @@ export default function CatalogAdmin() {
       setNotice(editingProduct ? "Peça atualizada." : "Peça adicionada.");
       await loadCatalog();
     } catch (error) {
-      setFormError(
-        error instanceof Error ? error.message : "Não foi possível salvar a peça.",
+      let message =
+        error instanceof Error ? error.message : "Não foi possível salvar a peça.";
+      const cleanupResults = await Promise.allSettled(
+        uploadedImageIds.map((id) => deleteImage(id, adminToken)),
       );
+      const cleanupErrors = cleanupResults.flatMap((result) =>
+        result.status === "rejected"
+          ? [
+              result.reason instanceof Error
+                ? result.reason.message
+                : "Falha desconhecida ao excluir uma imagem.",
+            ]
+          : [],
+      );
+      if (cleanupErrors.length) {
+        message += ` Não foi possível remover ${cleanupErrors.length} imagem(ns) enviada(s): ${cleanupErrors.join(" ")}`;
+      }
+      setFormError(message);
     } finally {
       setSaving(false);
     }
@@ -610,7 +690,10 @@ export default function CatalogAdmin() {
                   </label>
                   <div className="field field-full">
                     <span className="field-label">
-                      Imagens                       <span className="field-hint">({imageDrafts.length}/1)</span>
+                      Imagens{" "}
+                      <span className="field-hint">
+                        ({imageDrafts.length}/{MAX_PRODUCT_IMAGES})
+                      </span>
                     </span>
                     <div className="image-grid">
                       {imageDrafts.map((image) => (
@@ -627,28 +710,44 @@ export default function CatalogAdmin() {
                         </div>
                       ))}
                     </div>
-                    {imageDrafts.length === 0 && (
-                      <div className="image-url-row">
-                        <input
-                          type="text"
-                          inputMode="url"
-                          aria-label="URL da imagem"
-                          placeholder="https://... ou /images/peca.jpg"
-                          value={imageUrl}
-                          onChange={(event) => setImageUrl(event.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="button button-secondary"
-                          onClick={addImageUrl}
-                        >
-                          <Icon name="plus" size={16} />
-                          Usar imagem
-                        </button>
-                      </div>
+                    {imageDrafts.length < MAX_PRODUCT_IMAGES && (
+                      <>
+                        <div className="image-url-row">
+                          <input
+                            ref={imageInputRef}
+                            type="file"
+                            aria-label="Selecionar arquivo de imagem"
+                            accept="image/jpeg,image/png,image/webp"
+                            multiple
+                            onChange={(event) => {
+                              addImageFiles(event.target.files);
+                              event.target.value = "";
+                            }}
+                          />
+                        </div>
+                        <div className="image-url-row">
+                          <input
+                            type="text"
+                            inputMode="url"
+                            aria-label="URL da imagem existente"
+                            placeholder="URL de imagem existente"
+                            value={imageUrl}
+                            maxLength={2048}
+                            onChange={(event) => setImageUrl(event.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="button button-secondary"
+                            onClick={addImageUrl}
+                          >
+                            <Icon name="plus" size={16} />
+                            Usar URL
+                          </button>
+                        </div>
+                      </>
                     )}
                     <span className="upload-hint">
-                      A coluna `images` do banco atual armazena uma URL. Upload de arquivos e múltiplas imagens precisam de armazenamento e esquema adicionais.
+                      Envie JPEG, PNG ou WebP (até 5 MB). Novos arquivos ficam no Cloudinary; URLs existentes continuam compatíveis.
                     </span>
                   </div>
                 </div>
